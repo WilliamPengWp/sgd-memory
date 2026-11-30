@@ -17,10 +17,13 @@ const WHISPER_PORT = Number(process.env.WHISPER_PORT || 8795);
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || 8792);
 const DATABASE_URL = process.env.DATABASE_URL || '';
+const AGY_GATEWAY_URL = (process.env.AGY_GATEWAY_URL || '').replace(/\/+$/, '');
+const AGY_GATEWAY_TOKEN = process.env.AGY_GATEWAY_TOKEN || '';
 const AGY_CLI_BIN = process.env.AGY_CLI_BIN || '/usr/local/bin/agy';
-const AGY_MODEL = process.env.AGY_MODEL || 'gemini-3.8-flash-low';
+const AGY_MODEL = process.env.AGY_MODEL || 'gemini-4-neon';
+const AGY_EFFORT = process.env.AGY_EFFORT || 'xhigh';
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -222,8 +225,53 @@ function extractJsonFromText(rawText) {
   }
 }
 
-/* 4. Live Gemini 3.8 Flash via AGY CLI (Primary) + Direct Gemini API (Secondary) */
-function callAgyCliJson(prompt, timeoutMs = 28000) {
+/* 4. Live Gemini 4 Neon (xhigh) via Unified AGY Gateway (Primary) + Direct Gemini 4 API (Secondary) */
+async function callAgyGatewayJson(prompt, timeoutMs = 150000) {
+  if (!AGY_GATEWAY_URL || !AGY_GATEWAY_TOKEN) return null;
+  const strictPrompt = `[DIRECT SINGLE-TURN JSON ONLY: Do NOT call any tools, do NOT read/write files, and do NOT run shell commands. Output ONLY valid JSON in 1 turn.]\n\n${prompt}`;
+  try {
+    const resp = await fetch(`${AGY_GATEWAY_URL}/v1/prompt`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${AGY_GATEWAY_TOKEN}`,
+      },
+      body: JSON.stringify({
+        prompt: strictPrompt,
+        model: AGY_MODEL,
+        effort: AGY_EFFORT,
+        timeoutMs,
+        caller: 'pte-quest',
+      }),
+      signal: AbortSignal.timeout(timeoutMs + 10000),
+    });
+    if (!resp.ok) {
+      console.warn(`[pte-quest] agy-gateway returned HTTP ${resp.status}`);
+      return null;
+    }
+    const data = await resp.json();
+    if (!data?.ok || typeof data.text !== 'string') {
+      console.warn('[pte-quest] agy-gateway returned non-ok or empty payload');
+      return null;
+    }
+    const parsed = extractJsonFromText(data.text);
+    if (!parsed) return null;
+    const usedModel = data.model || AGY_MODEL;
+    const usedEffort = data.effort || AGY_EFFORT;
+    return {
+      ...parsed,
+      aiModel: `${usedModel} (${usedEffort})`,
+      model: usedModel,
+      effort: usedEffort,
+      provider: 'agy-gateway',
+    };
+  } catch (err) {
+    console.warn('[pte-quest] agy-gateway error:', err?.message || String(err));
+    return null;
+  }
+}
+
+function callAgyCliJson(prompt, timeoutMs = 150000) {
   return new Promise((resolve) => {
     const homeDir = process.env.HOME || os.homedir();
     const oauthFile = path.join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
@@ -237,7 +285,7 @@ function callAgyCliJson(prompt, timeoutMs = 28000) {
     const strictPrompt = `[DIRECT SINGLE-TURN JSON ONLY: Do NOT call any tools, do NOT read/write files, and do NOT run shell commands. Output ONLY valid JSON in 1 turn.]\n\n${prompt}`;
     const child = spawn(
       AGY_CLI_BIN,
-      ['-p', strictPrompt, '--model', AGY_MODEL, '--output-format', 'json', '--disable-slash-commands'],
+      ['-p', strictPrompt, '--model', AGY_MODEL, '--effort', AGY_EFFORT, '--output-format', 'json', '--disable-slash-commands'],
       {
         cwd: emptyCwd,
         env: { ...process.env, CI: '1' },
@@ -259,6 +307,13 @@ function callAgyCliJson(prompt, timeoutMs = 28000) {
 
     child.on('close', () => {
       clearTimeout(timer);
+      const formatCliMeta = (obj) => ({
+        ...obj,
+        aiModel: `${AGY_MODEL} (${AGY_EFFORT})`,
+        model: AGY_MODEL,
+        effort: AGY_EFFORT,
+        provider: 'agy-cli',
+      });
       const lines = stdout
         .split(/\r?\n/)
         .map((l) => l.trim())
@@ -269,7 +324,7 @@ function callAgyCliJson(prompt, timeoutMs = 28000) {
             const envObj = JSON.parse(lines[i]);
             if (envObj?.status === 'SUCCESS' && typeof envObj.response === 'string') {
               const parsed = extractJsonFromText(envObj.response);
-              if (parsed) return resolve({ ...parsed, aiModel: AGY_MODEL });
+              if (parsed) return resolve(formatCliMeta(parsed));
             }
           } catch {
             // Continue
@@ -277,7 +332,7 @@ function callAgyCliJson(prompt, timeoutMs = 28000) {
         }
       }
       const direct = extractJsonFromText(stdout);
-      resolve(direct ? { ...direct, aiModel: AGY_MODEL } : null);
+      resolve(direct ? formatCliMeta(direct) : null);
     });
 
     child.on('error', () => {
@@ -287,32 +342,70 @@ function callAgyCliJson(prompt, timeoutMs = 28000) {
   });
 }
 
-async function callDirectGeminiJson(prompt, temperature = 0.4) {
+function extractGeminiNonThoughtText(data) {
+  const parts = data?.candidates?.[0]?.content?.parts || [];
+  const nonThought = parts
+    .filter((p) => p && p.thought !== true && typeof p.text === 'string' && p.text.trim())
+    .map((p) => p.text);
+  if (nonThought.length > 0) return nonThought.join('\n');
+  return parts
+    .filter((p) => p && typeof p.text === 'string' && p.text.trim())
+    .map((p) => p.text)
+    .join('\n');
+}
+
+async function callDirectGeminiJson(prompt) {
   if (!GEMINI_API_KEY) return null;
-  try {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(
-      GEMINI_API_KEY
-    )}`;
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          temperature,
-        },
-      }),
-      signal: AbortSignal.timeout(12000),
-    });
-    if (!resp.ok) return null;
-    const data = await resp.json();
-    const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    const parsed = extractJsonFromText(raw);
-    return parsed ? { ...parsed, aiModel: GEMINI_MODEL } : null;
-  } catch {
-    return null;
+  const candidateModels = [...new Set(['gemini-4-neon', GEMINI_MODEL, 'gemini-4-hydrogen'].filter(Boolean))];
+  for (const model of candidateModels) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        model
+      )}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
+      const isGemini4 = model.startsWith('gemini-4-');
+      const generationConfig = isGemini4
+        ? {
+            responseMimeType: 'application/json',
+            maxOutputTokens: 65536,
+            thinkingConfig: { thinkingLevel: 'xhigh' },
+          }
+        : {
+            responseMimeType: 'application/json',
+            maxOutputTokens: 65536,
+          };
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig,
+        }),
+        signal: AbortSignal.timeout(120000),
+      });
+      if (!resp.ok) {
+        console.warn(`[pte-quest] direct Gemini ${model} returned HTTP ${resp.status}`);
+        if ([429, 403, 404, 400].includes(resp.status)) {
+          continue;
+        }
+        return null;
+      }
+      const data = await resp.json();
+      const raw = extractGeminiNonThoughtText(data);
+      const parsed = extractJsonFromText(raw);
+      if (parsed) {
+        return {
+          ...parsed,
+          aiModel: isGemini4 ? `${model} (xhigh)` : model,
+          model,
+          effort: isGemini4 ? 'xhigh' : undefined,
+          provider: 'direct-gemini',
+        };
+      }
+    } catch (err) {
+      console.warn(`[pte-quest] direct Gemini ${model} error:`, err?.message || String(err));
+    }
   }
+  return null;
 }
 
 /* 5. Score Acoustic Whisper Metrics into PTE /90 Card */
@@ -549,7 +642,10 @@ const server = http.createServer(async (req, res) => {
         service: 'pte-quest',
         db: dbOk,
         whisperStt: whisperOk,
-        agyLlmReady: agyHydrated || fs.existsSync(AGY_CLI_BIN),
+        agyLlmReady: Boolean(AGY_GATEWAY_URL && AGY_GATEWAY_TOKEN) || agyHydrated || fs.existsSync(AGY_CLI_BIN),
+        agyGateway: Boolean(AGY_GATEWAY_URL && AGY_GATEWAY_TOKEN),
+        agyModel: AGY_MODEL,
+        agyEffort: AGY_EFFORT,
         predictionWeek,
         ts: new Date().toISOString(),
       });
@@ -670,7 +766,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, ...scoreCard });
     }
 
-    // 6. Real LLM PTE Double-Marking Examiner (AGY gemini-3.8-flash-low -> Direct Gemini -> Fallback)
+    // 6. Real LLM PTE Double-Marking Examiner (Unified AGY Gateway gemini-4-neon xhigh -> Direct Gemini 4 -> Fallback)
     if (pathname === '/api/ai/coach' && req.method === 'POST') {
       const params = await readJsonBody(req, 64 * 1024);
       const prompt = `You are an official PTE Academic (post-August 2025 double-marking) examiner coaching a Taiwanese software engineer targeting PTE 58-62 (Australia Competent English).
@@ -687,17 +783,27 @@ Return ONLY valid JSON with these exact keys:
   "upgradedSample": "Natural, idiomatic 58-65+ response keeping their ideas (or clean target sentence for RS/RA)"
 }`;
 
-      const agyResult = await callAgyCliJson(prompt, 26000);
+      const agyResult =
+        AGY_GATEWAY_URL && AGY_GATEWAY_TOKEN
+          ? await callAgyGatewayJson(prompt, 150000)
+          : !AGY_GATEWAY_URL
+            ? await callAgyCliJson(prompt, 150000)
+            : null;
       if (agyResult && typeof agyResult.estimatedBand === 'number') {
         return sendJson(res, 200, agyResult);
       }
 
-      const directResult = await callDirectGeminiJson(prompt, 0.4);
+      const directResult = await callDirectGeminiJson(prompt);
       if (directResult && typeof directResult.estimatedBand === 'number') {
         return sendJson(res, 200, directResult);
       }
 
-      return sendJson(res, 200, evaluateDeterministicCoach(params));
+      const fallback = evaluateDeterministicCoach(params);
+      return sendJson(res, 200, {
+        ...fallback,
+        model: fallback.aiModel,
+        provider: 'deterministic-fallback',
+      });
     }
 
     // 7. Serve Static Frontend Bundle

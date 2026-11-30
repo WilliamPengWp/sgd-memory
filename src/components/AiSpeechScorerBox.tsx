@@ -281,7 +281,7 @@ export const AiSpeechScorerBox: React.FC<AiSpeechScorerBoxProps> = ({
           {coach && !scoringAi && (
             <div className="ai-coach-notes">
               <div style={{ fontSize: '0.73rem', color: 'var(--text-muted)', marginBottom: '0.25rem', fontFamily: 'var(--font-mono)' }}>
-                AI 考官引擎：{coach.aiModel || 'gemini-3.8-flash'}
+                AI 考官引擎：{coach.aiModel || 'gemini-4-neon (xhigh)'}
               </div>
               <div>✓ {coach.strengthsZh}</div>
               <div style={{ color: 'var(--text-secondary)', marginTop: '0.2rem' }}>

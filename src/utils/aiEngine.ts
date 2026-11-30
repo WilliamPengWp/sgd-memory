@@ -66,6 +66,9 @@ export interface AiCoachDiagnosis {
   fixesZh: string;
   upgradedSample: string;
   aiModel?: string;
+  model?: string;
+  effort?: string;
+  provider?: string;
 }
 
 /**
@@ -238,8 +241,32 @@ function evaluateLocalCoachFallback(params: {
   };
 }
 
+function parseGeminiJsonParts(data: unknown): Record<string, unknown> | null {
+  const candidates = (data as { candidates?: Array<{ content?: { parts?: Array<{ thought?: boolean; text?: string }> } }> })?.candidates;
+  const parts = candidates?.[0]?.content?.parts || [];
+  const nonThought = parts
+    .filter((p) => p && p.thought !== true && typeof p.text === 'string' && p.text.trim())
+    .map((p) => p.text as string);
+  const textPool = nonThought.length > 0
+    ? [nonThought.join('\n')]
+    : parts.filter((p) => p && typeof p.text === 'string' && p.text.trim()).map((p) => p.text as string);
+
+  for (const raw of textPool) {
+    const cleaned = raw.replace(/```json/gi, '').replace(/```/g, '').trim();
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start === -1 || end <= start) continue;
+    try {
+      return JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
+    } catch {
+      // Try next text block
+    }
+  }
+  return null;
+}
+
 /**
- * Calls real Gemini 3.8 Flash via `/api/ai/coach` (or personal Gemini API key if configured)
+ * Calls real Gemini 4 Neon (xhigh) via `/api/ai/coach` (or personal Gemini API key: gemini-4-neon -> gemini-4-hydrogen xhigh)
  */
 export async function callGeminiWritingOrSpeakingCoach(params: {
   taskType: string;
@@ -260,35 +287,54 @@ Return ONLY valid JSON:
   "fixesZh": "Traditional Chinese specific fixes for Content, Form, Grammar, or Template-risk",
   "upgradedSample": "Improved natural response keeping the user's own ideas"
 }`;
-    try {
-      const resp = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
-          localKey
-        )}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: sysPrompt }] }],
-            generationConfig: {
-              responseMimeType: 'application/json',
-              temperature: 0.4,
-            },
-          }),
-        }
-      );
-      if (resp.ok) {
-        const data = await resp.json();
-        const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (rawText) {
-          const parsed = JSON.parse(rawText);
-          if (typeof parsed?.estimatedBand === 'number') {
-            return { ...parsed, aiModel: 'gemini-2.5-flash' };
+    const byokModels = ['gemini-4-neon', 'gemini-4-hydrogen'] as const;
+    for (const model of byokModels) {
+      const ctrl = new AbortController();
+      const timer = window.setTimeout(() => ctrl.abort(), 150000);
+      try {
+        const resp = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+            model
+          )}:generateContent?key=${encodeURIComponent(localKey)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: sysPrompt }] }],
+              generationConfig: {
+                responseMimeType: 'application/json',
+                maxOutputTokens: 65536,
+                thinkingConfig: { thinkingLevel: 'xhigh' },
+              },
+            }),
+            signal: ctrl.signal,
           }
+        );
+        if (resp.ok) {
+          const data = await resp.json();
+          const parsed = parseGeminiJsonParts(data);
+          if (parsed && typeof parsed.estimatedBand === 'number') {
+            return {
+              estimatedBand: parsed.estimatedBand,
+              strengthsZh: String(parsed.strengthsZh || ''),
+              fixesZh: String(parsed.fixesZh || ''),
+              upgradedSample: String(parsed.upgradedSample || ''),
+              aiModel: `${model} (xhigh)`,
+              model,
+              effort: 'xhigh',
+              provider: 'byok-gemini',
+            };
+          }
+        } else if ([429, 403, 400, 404].includes(resp.status)) {
+          continue;
+        } else {
+          break;
         }
+      } catch {
+        // Try next model or fall through to server endpoint
+      } finally {
+        window.clearTimeout(timer);
       }
-    } catch {
-      // Fall through to server endpoint
     }
   }
 
