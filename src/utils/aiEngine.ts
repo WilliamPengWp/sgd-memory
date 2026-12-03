@@ -266,7 +266,7 @@ function parseGeminiJsonParts(data: unknown): Record<string, unknown> | null {
 }
 
 /**
- * Calls real Gemini 4 Neon (xhigh) via `/api/ai/coach` (or personal Gemini API key: gemini-4-neon -> gemini-4-hydrogen xhigh)
+ * Calls real Gemini 4 Neon (medium) via `/api/ai/coach` (or personal Gemini API key: gemini-4-neon medium -> gemini-4-hydrogen high)
  */
 export async function callGeminiWritingOrSpeakingCoach(params: {
   taskType: string;
@@ -287,10 +287,13 @@ Return ONLY valid JSON:
   "fixesZh": "Traditional Chinese specific fixes for Content, Form, Grammar, or Template-risk",
   "upgradedSample": "Improved natural response keeping the user's own ideas"
 }`;
-    const byokModels = ['gemini-4-neon', 'gemini-4-hydrogen'] as const;
-    for (const model of byokModels) {
+    const byokModels = [
+      { model: 'gemini-4-neon', thinkingLevel: 'medium' },
+      { model: 'gemini-4-hydrogen', thinkingLevel: 'high' },
+    ] as const;
+    for (const { model, thinkingLevel } of byokModels) {
       const ctrl = new AbortController();
-      const timer = window.setTimeout(() => ctrl.abort(), 150000);
+      const timer = window.setTimeout(() => ctrl.abort(), 90000);
       try {
         const resp = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
@@ -304,7 +307,7 @@ Return ONLY valid JSON:
               generationConfig: {
                 responseMimeType: 'application/json',
                 maxOutputTokens: 65536,
-                thinkingConfig: { thinkingLevel: 'xhigh' },
+                thinkingConfig: { thinkingLevel },
               },
             }),
             signal: ctrl.signal,
@@ -319,9 +322,9 @@ Return ONLY valid JSON:
               strengthsZh: String(parsed.strengthsZh || ''),
               fixesZh: String(parsed.fixesZh || ''),
               upgradedSample: String(parsed.upgradedSample || ''),
-              aiModel: `${model} (xhigh)`,
+              aiModel: `${model} (${thinkingLevel})`,
               model,
-              effort: 'xhigh',
+              effort: thinkingLevel,
               provider: 'byok-gemini',
             };
           }

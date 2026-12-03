@@ -21,7 +21,7 @@ const AGY_GATEWAY_URL = (process.env.AGY_GATEWAY_URL || '').replace(/\/+$/, '');
 const AGY_GATEWAY_TOKEN = process.env.AGY_GATEWAY_TOKEN || '';
 const AGY_CLI_BIN = process.env.AGY_CLI_BIN || '/usr/local/bin/agy';
 const AGY_MODEL = process.env.AGY_MODEL || 'gemini-4-neon';
-const AGY_EFFORT = process.env.AGY_EFFORT || 'xhigh';
+const AGY_EFFORT = process.env.AGY_EFFORT || 'medium';
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-4-hydrogen';
 
@@ -225,8 +225,8 @@ function extractJsonFromText(rawText) {
   }
 }
 
-/* 4. Live Gemini 4 Neon (xhigh) via Unified AGY Gateway (Primary) + Direct Gemini 4 API (Secondary) */
-async function callAgyGatewayJson(prompt, timeoutMs = 150000) {
+/* 4. Live Gemini 4 Neon (medium) via Unified AGY Gateway (Primary) + Direct Gemini 4 API (Secondary) */
+async function callAgyGatewayJson(prompt, timeoutMs = 60000) {
   if (!AGY_GATEWAY_URL || !AGY_GATEWAY_TOKEN) return null;
   const strictPrompt = `[DIRECT SINGLE-TURN JSON ONLY: Do NOT call any tools, do NOT read/write files, and do NOT run shell commands. Output ONLY valid JSON in 1 turn.]\n\n${prompt}`;
   try {
@@ -271,7 +271,7 @@ async function callAgyGatewayJson(prompt, timeoutMs = 150000) {
   }
 }
 
-function callAgyCliJson(prompt, timeoutMs = 150000) {
+function callAgyCliJson(prompt, timeoutMs = 60000) {
   return new Promise((resolve) => {
     const homeDir = process.env.HOME || os.homedir();
     const oauthFile = path.join(homeDir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
@@ -356,8 +356,14 @@ function extractGeminiNonThoughtText(data) {
 
 async function callDirectGeminiJson(prompt) {
   if (!GEMINI_API_KEY) return null;
-  const candidateModels = [...new Set(['gemini-4-neon', GEMINI_MODEL, 'gemini-4-hydrogen'].filter(Boolean))];
-  for (const model of candidateModels) {
+  const candidateEntries = [
+    { model: 'gemini-4-neon', thinkingLevel: 'medium' },
+    ...(GEMINI_MODEL && GEMINI_MODEL !== 'gemini-4-neon' && GEMINI_MODEL !== 'gemini-4-hydrogen'
+      ? [{ model: GEMINI_MODEL, thinkingLevel: 'high' }]
+      : []),
+    { model: 'gemini-4-hydrogen', thinkingLevel: 'high' },
+  ];
+  for (const { model, thinkingLevel } of candidateEntries) {
     try {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
         model
@@ -367,7 +373,7 @@ async function callDirectGeminiJson(prompt) {
         ? {
             responseMimeType: 'application/json',
             maxOutputTokens: 65536,
-            thinkingConfig: { thinkingLevel: 'xhigh' },
+            thinkingConfig: { thinkingLevel },
           }
         : {
             responseMimeType: 'application/json',
@@ -380,7 +386,7 @@ async function callDirectGeminiJson(prompt) {
           contents: [{ parts: [{ text: prompt }] }],
           generationConfig,
         }),
-        signal: AbortSignal.timeout(120000),
+        signal: AbortSignal.timeout(60000),
       });
       if (!resp.ok) {
         console.warn(`[pte-quest] direct Gemini ${model} returned HTTP ${resp.status}`);
@@ -395,9 +401,9 @@ async function callDirectGeminiJson(prompt) {
       if (parsed) {
         return {
           ...parsed,
-          aiModel: isGemini4 ? `${model} (xhigh)` : model,
+          aiModel: isGemini4 ? `${model} (${thinkingLevel})` : model,
           model,
-          effort: isGemini4 ? 'xhigh' : undefined,
+          effort: isGemini4 ? thinkingLevel : undefined,
           provider: 'direct-gemini',
         };
       }
@@ -766,7 +772,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, ...scoreCard });
     }
 
-    // 6. Real LLM PTE Double-Marking Examiner (Unified AGY Gateway gemini-4-neon xhigh -> Direct Gemini 4 -> Fallback)
+    // 6. Real LLM PTE Double-Marking Examiner (Unified AGY Gateway gemini-4-neon medium -> Direct Gemini 4 -> Fallback)
     if (pathname === '/api/ai/coach' && req.method === 'POST') {
       const params = await readJsonBody(req, 64 * 1024);
       const prompt = `You are an official PTE Academic (post-August 2025 double-marking) examiner coaching a Taiwanese software engineer targeting PTE 58-62 (Australia Competent English).
@@ -785,9 +791,9 @@ Return ONLY valid JSON with these exact keys:
 
       const agyResult =
         AGY_GATEWAY_URL && AGY_GATEWAY_TOKEN
-          ? await callAgyGatewayJson(prompt, 150000)
+          ? await callAgyGatewayJson(prompt, 60000)
           : !AGY_GATEWAY_URL
-            ? await callAgyCliJson(prompt, 150000)
+            ? await callAgyCliJson(prompt, 60000)
             : null;
       if (agyResult && typeof agyResult.estimatedBand === 'number') {
         return sendJson(res, 200, agyResult);
