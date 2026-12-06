@@ -67,6 +67,31 @@ export interface LivePredictionPayload {
     keywords: string[];
     isNew?: boolean;
   }>;
+  sgd?: LiveSgdItem[];
+}
+
+export interface LiveSgdTurn {
+  speaker: string;
+  roleIdx: number;
+  text: string;
+}
+
+export interface LiveSgdItem {
+  id: number;
+  audioSlug: string;
+  title: string;
+  narration: string;
+  turns: LiveSgdTurn[];
+  keywords: string[];
+  wordCount: number;
+  estDurationSec: number;
+  isNew?: boolean;
+}
+
+export interface UnifiedSgdItem extends LiveSgdItem {
+  topicZh?: string;
+  audioUrl: string;
+  referenceSummaryCues?: SgdQuestion['speakers'];
 }
 
 export interface IndexedWritingPrompt extends WritingPrompt {
@@ -81,7 +106,7 @@ export interface UnifiedQuestionBank {
   wfd: WfdItem[];
   rs: RsQuestion[];
   ra: RaQuestion[];
-  sgd: SgdQuestion[];
+  sgd: UnifiedSgdItem[];
   rts: RtsQuestion[];
   fib: FibItem[];
   writing: IndexedWritingPrompt[];
@@ -270,8 +295,62 @@ export function buildUnifiedBank(
   }
 
   const allWriting = [...curatedWriting, ...liveWriting];
+
+  // 5. SGD: Authentic 3-speaker full discussion tracks from weekly prediction bank
+  // Match user's legacy SGD_QUESTIONS ONLY as reference summary answers (never as listening audio!)
+  const matchLegacySgd = (title: string, narration: string): SgdQuestion | undefined => {
+    const words = `${title} ${narration}`
+      .toLowerCase()
+      .match(/[a-z]{4,}/g) || [];
+    const wordSet = new Set(words);
+    let best: SgdQuestion | undefined;
+    let bestScore = 0;
+    for (const leg of SGD_QUESTIONS) {
+      const legWords = leg.topic.toLowerCase().match(/[a-z]{4,}/g) || [];
+      let score = 0;
+      for (const w of legWords) {
+        if (wordSet.has(w)) score += 2;
+        else if ([...wordSet].some((tw) => tw.startsWith(w.slice(0, 5)) || w.startsWith(tw.slice(0, 5)))) score += 1;
+      }
+      if (score >= 2 && score > bestScore) {
+        bestScore = score;
+        best = leg;
+      }
+    }
+    return best;
+  };
+
+  const allSgd: UnifiedSgdItem[] =
+    live?.sgd && live.sgd.length > 0
+      ? live.sgd.map((item) => {
+          const matched = matchLegacySgd(item.title, item.narration);
+          return {
+            ...item,
+            topicZh: matched?.topicZh,
+            audioUrl: `./api/sgd-audio/${item.audioSlug}.mp3`,
+            referenceSummaryCues: matched?.speakers,
+          };
+        })
+      : SGD_QUESTIONS.map((q) => ({
+          id: q.id,
+          audioSlug: '',
+          title: q.topic,
+          topicZh: q.topicZh,
+          narration: `Three speakers are discussing ${q.topic}.`,
+          turns: [],
+          keywords: q.speakers
+            .map((s) => s.text)
+            .join(' ')
+            .split(/\s+/)
+            .filter((w) => w.length >= 5),
+          wordCount: 0,
+          estDurationSec: 150,
+          audioUrl: '',
+          referenceSummaryCues: q.speakers,
+        }));
+
   const totalPredictionsCount =
-    allWfd.length + allRs.length + allRa.length + SGD_QUESTIONS.length + RTS_QUESTIONS.length + FIB_ITEMS.length + allWriting.length;
+    allWfd.length + allRs.length + allRa.length + allSgd.length + RTS_QUESTIONS.length + FIB_ITEMS.length + allWriting.length;
 
   return {
     weekLabel: live?.weekLabel || '2026 當週最新預測',
@@ -280,7 +359,7 @@ export function buildUnifiedBank(
     wfd: allWfd,
     rs: allRs,
     ra: allRa,
-    sgd: SGD_QUESTIONS,
+    sgd: allSgd,
     rts: RTS_QUESTIONS,
     fib: FIB_ITEMS,
     writing: allWriting,
@@ -495,6 +574,45 @@ export function saveDailyStream(state: DailyStreamState): void {
   }
 }
 
+export function reconcileStreamWithBank(
+  stream: DailyStreamState,
+  bank: UnifiedQuestionBank
+): DailyStreamState {
+  const completedSet = new Set(stream.completedUids || []);
+  const usedSgdIds = new Set(
+    stream.queue
+      .filter((q) => q.deck === 'sgd' && bank.sgd.some((s) => s.id === q.itemId))
+      .map((q) => q.itemId)
+  );
+  let changed = false;
+
+  const updatedQueue = stream.queue.map((q) => {
+    if (itemExistsInBank(bank, q.deck, q.itemId)) return q;
+    if (completedSet.has(q.uid)) return q;
+    if (q.deck === 'sgd' && bank.sgd.length > 0) {
+      const replacement = bank.sgd.find((s) => !usedSgdIds.has(s.id)) || bank.sgd[0];
+      usedSgdIds.add(replacement.id);
+      changed = true;
+      return {
+        ...q,
+        uid: `sgd:${replacement.id}-${stream.date}`,
+        itemId: replacement.id,
+        reason: 'prediction' as const,
+      };
+    }
+    return q;
+  });
+
+  const next: DailyStreamState = {
+    ...stream,
+    queue: updatedQueue,
+    completedUids: Array.isArray(stream.completedUids) ? stream.completedUids : [],
+    scoresByUid: stream.scoresByUid || {},
+  };
+  if (changed) saveDailyStream(next);
+  return next;
+}
+
 export function loadOrBuildDailyStream(
   cardsMap: Record<string, SrsCard>,
   bank: UnifiedQuestionBank
@@ -504,18 +622,12 @@ export function loadOrBuildDailyStream(
     const raw = localStorage.getItem(DAILY_STREAM_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as DailyStreamState;
-      if (
-        parsed &&
-        parsed.date === today &&
-        Array.isArray(parsed.queue) &&
-        parsed.queue.length > 0 &&
-        parsed.queue.every((q) => itemExistsInBank(bank, q.deck, q.itemId))
-      ) {
-        return {
-          ...parsed,
-          completedUids: Array.isArray(parsed.completedUids) ? parsed.completedUids : [],
-          scoresByUid: parsed.scoresByUid || {},
-        };
+      if (parsed && parsed.date === today && Array.isArray(parsed.queue) && parsed.queue.length > 0) {
+        const reconciled = reconcileStreamWithBank(parsed, bank);
+        const completedSet = new Set(reconciled.completedUids);
+        if (reconciled.queue.every((q) => completedSet.has(q.uid) || itemExistsInBank(bank, q.deck, q.itemId))) {
+          return reconciled;
+        }
       }
     }
   } catch {

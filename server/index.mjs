@@ -12,7 +12,86 @@ const DIST_DIR = path.resolve(__dirname, '../dist');
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
 const WHISPER_PYTHON = path.resolve(__dirname, '../.venv/bin/python');
 const WHISPER_SCRIPT = path.resolve(__dirname, './whisper_worker.py');
+const SGD_TTS_SCRIPT = path.resolve(__dirname, './sgd_tts.py');
+const SGD_AUDIO_DIR = process.env.SGD_AUDIO_DIR || path.join(process.env.HOME || os.homedir(), 'sgd-audio');
 const WHISPER_PORT = Number(process.env.WHISPER_PORT || 8795);
+const inFlightSgdRenders = new Map();
+
+function renderSgdAudioOnDemand(item) {
+  const slug = String(item?.audioSlug || '').replace(/[^a-z0-9-]/g, '');
+  if (!slug) return Promise.reject(new Error('Invalid SGD audio slug'));
+  if (inFlightSgdRenders.has(slug)) return inFlightSgdRenders.get(slug);
+
+  const p = new Promise((resolve, reject) => {
+    if (!fs.existsSync(WHISPER_PYTHON) || !fs.existsSync(SGD_TTS_SCRIPT)) {
+      return reject(new Error('SGD TTS renderer not installed'));
+    }
+    fs.mkdirSync(SGD_AUDIO_DIR, { recursive: true });
+    const child = spawn(
+      WHISPER_PYTHON,
+      [SGD_TTS_SCRIPT, '--single-stdin', '--out-dir', SGD_AUDIO_DIR],
+      {
+        env: { ...process.env, SGD_AUDIO_DIR },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      }
+    );
+    let errBuf = '';
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      reject(new Error('SGD TTS synthesis timed out'));
+    }, 60000);
+
+    child.stderr.on('data', (d) => { errBuf += d.toString('utf8'); });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      const outPath = path.join(SGD_AUDIO_DIR, `sgd_${slug}.mp3`);
+      if (code === 0 && fs.existsSync(outPath) && fs.statSync(outPath).size > 8000) {
+        resolve(outPath);
+      } else {
+        reject(new Error(`SGD TTS failed (${code}): ${errBuf.slice(-200)}`));
+      }
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.stdin.write(JSON.stringify(item));
+    child.stdin.end();
+  }).finally(() => {
+    inFlightSgdRenders.delete(slug);
+  });
+
+  inFlightSgdRenders.set(slug, p);
+  return p;
+}
+
+function streamMp3WithRange(req, res, filePath) {
+  const stat = fs.statSync(filePath);
+  const range = req.headers.range;
+  const cacheHeader = 'public, max-age=604800';
+  if (range) {
+    const match = /bytes=(\d*)-(\d*)/.exec(range);
+    const start = match && match[1] ? parseInt(match[1], 10) : 0;
+    const end = match && match[2] ? parseInt(match[2], 10) : stat.size - 1;
+    if (start >= 0 && start < stat.size && end >= start && end < stat.size) {
+      res.writeHead(206, {
+        'Content-Type': 'audio/mpeg',
+        'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': end - start + 1,
+        'Cache-Control': cacheHeader,
+      });
+      return fs.createReadStream(filePath, { start, end }).pipe(res);
+    }
+  }
+  res.writeHead(200, {
+    'Content-Type': 'audio/mpeg',
+    'Content-Length': stat.size,
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': cacheHeader,
+  });
+  return fs.createReadStream(filePath).pipe(res);
+}
 
 const HOST = process.env.HOST || '127.0.0.1';
 const PORT = Number(process.env.PORT || 8792);
@@ -684,7 +763,21 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname === '/api/predictions/sync' && req.method === 'POST') {
-      const payload = await syncWeeklyPredictions(pool);
+      const payload = await syncWeeklyPredictions(pool, { renderSgdAudio: false });
+      // Pre-render any newly added SGD audio tracks in background
+      if (Array.isArray(payload.sgd) && payload.sgd.length > 0 && fs.existsSync(WHISPER_PYTHON) && fs.existsSync(SGD_TTS_SCRIPT)) {
+        const tmpJson = path.join(os.tmpdir(), `sgd_bg_${Date.now()}.json`);
+        try {
+          fs.writeFileSync(tmpJson, JSON.stringify({ sgd: payload.sgd }));
+          const bg = spawn(WHISPER_PYTHON, [SGD_TTS_SCRIPT, '--batch-json', tmpJson, '--out-dir', SGD_AUDIO_DIR], {
+            env: { ...process.env, SGD_AUDIO_DIR },
+            stdio: 'ignore',
+          });
+          bg.on('exit', () => {
+            try { fs.unlinkSync(tmpJson); } catch {}
+          });
+        } catch {}
+      }
       return sendJson(res, 200, {
         ok: true,
         syncedAt: payload.syncedAt,
@@ -692,6 +785,57 @@ const server = http.createServer(async (req, res) => {
         counts: payload.counts,
         payload,
       });
+    }
+
+    // 3b. Authentic 3-Speaker Neural SGD Discussion Audio Streaming (Cached + On-Demand)
+    if (pathname.startsWith('/api/sgd-audio/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      const rawName = decodeURIComponent(pathname.slice('/api/sgd-audio/'.length));
+      const m = rawName.match(/^([a-z0-9-]+)\.mp3$/i);
+      if (!m) {
+        res.writeHead(400);
+        return res.end('Invalid SGD audio filename');
+      }
+      const slug = m[1].toLowerCase();
+      const cachedPath = path.join(SGD_AUDIO_DIR, `sgd_${slug}.mp3`);
+
+      if (!fs.existsSync(cachedPath) || fs.statSync(cachedPath).size < 8000) {
+        let bankPayload = null;
+        if (pool) {
+          try {
+            const { rows } = await pool.query(
+              "SELECT payload_json FROM pte_prediction_bank WHERE bank_id = 'latest'"
+            );
+            bankPayload = rows[0]?.payload_json || null;
+          } catch {}
+        }
+        if (!bankPayload) bankPayload = readStaticPredictionsFallback();
+        const sgdItem = Array.isArray(bankPayload?.sgd)
+          ? bankPayload.sgd.find((x) => String(x.audioSlug || '').toLowerCase() === slug)
+          : null;
+        if (!sgdItem) {
+          res.writeHead(404);
+          return res.end('SGD discussion audio not found');
+        }
+        try {
+          await renderSgdAudioOnDemand(sgdItem);
+        } catch (err) {
+          console.error('[pte-quest] SGD on-demand render failed:', err.message);
+          res.writeHead(503);
+          return res.end('Audio synthesis temporarily unavailable');
+        }
+      }
+
+      if (req.method === 'HEAD') {
+        const stat = fs.statSync(cachedPath);
+        res.writeHead(200, {
+          'Content-Type': 'audio/mpeg',
+          'Content-Length': stat.size,
+          'Accept-Ranges': 'bytes',
+          'Cache-Control': 'public, max-age=604800',
+        });
+        return res.end();
+      }
+      return streamMp3WithRange(req, res, cachedPath);
     }
 
     // 4. Cloud Progress Pull & Push

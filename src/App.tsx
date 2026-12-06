@@ -35,6 +35,7 @@ import {
   buildUnifiedBank,
   buildUnifiedRegistrations,
   loadOrBuildDailyStream,
+  reconcileStreamWithBank,
   generateDailyStream,
   saveDailyStream,
   appendBonusQuestions,
@@ -135,8 +136,9 @@ export const App: React.FC = () => {
         Array.isArray(cloudDaily.queue) &&
         cloudDaily.completedUids.length >= localDaily.completedUids.length
       ) {
-        saveDailyStream(cloudDaily);
-        setDailyStream(cloudDaily);
+        const reconciledCloud = reconcileStreamWithBank(cloudDaily, activeBank);
+        saveDailyStream(reconciledCloud);
+        setDailyStream(reconciledCloud);
       } else {
         setDailyStream(localDaily);
       }

@@ -77,11 +77,9 @@ export const DailyFocusStage: React.FC<DailyFocusStageProps> = ({
   // FIB state
   const [fibChoice, setFibChoice] = useState<string | null>(null);
 
-  // SGD audio player ref (reused across s1 -> s2 -> s3 so mobile browsers never block chained playback)
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const seqTimerRef = useRef<number | null>(null);
-  const [playingAudioSrc, setPlayingAudioSrc] = useState<string | null>(null);
-  const [sgdSeqStep, setSgdSeqStep] = useState<number | null>(null);
+  // SGD native audio element ref for playback speed control and clean stop on card change
+  const sgdAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const [sgdPlaybackRate, setSgdPlaybackRate] = useState<number>(1.0);
 
   // Writing states
   const [writingDraft, setWritingDraft] = useState('');
@@ -89,24 +87,13 @@ export const DailyFocusStage: React.FC<DailyFocusStageProps> = ({
   const [writingCoach, setWritingCoach] = useState<AiCoachDiagnosis | null>(null);
   const [writingLoading, setWritingLoading] = useState(false);
 
-  const stopAllAudio = () => {
-    stopSpeaking();
-    if (seqTimerRef.current) {
-      window.clearTimeout(seqTimerRef.current);
-      seqTimerRef.current = null;
-    }
-    if (audioRef.current) {
-      audioRef.current.onended = null;
-      audioRef.current.onerror = null;
-      audioRef.current.pause();
-    }
-    setPlayingAudioSrc(null);
-    setSgdSeqStep(null);
-  };
-
   // Reset card states whenever currentEntry changes
   useEffect(() => {
-    stopAllAudio();
+    stopSpeaking();
+    if (sgdAudioElRef.current) {
+      sgdAudioElRef.current.pause();
+      sgdAudioElRef.current.currentTime = 0;
+    }
     setAttempted(false);
     setLatestScore(undefined);
     setRevealHint(false);
@@ -118,64 +105,13 @@ export const DailyFocusStage: React.FC<DailyFocusStageProps> = ({
     setWritingLint(null);
     setWritingCoach(null);
     setWritingLoading(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentEntry?.uid]);
 
-  const playMp3 = (relPath: string, fallbackText?: string) => {
-    if (playingAudioSrc === relPath) {
-      stopAllAudio();
-      return;
+  useEffect(() => {
+    if (sgdAudioElRef.current) {
+      sgdAudioElRef.current.playbackRate = sgdPlaybackRate;
     }
-    stopAllAudio();
-    const el = audioRef.current ?? new Audio();
-    audioRef.current = el;
-    el.src = resolvePublicAsset(relPath);
-    setPlayingAudioSrc(relPath);
-    el.onended = () => setPlayingAudioSrc(null);
-    el.onerror = () => {
-      setPlayingAudioSrc(null);
-      if (fallbackText) speakEnglish(fallbackText, accent, speechRate);
-    };
-    el.play().catch(() => {
-      setPlayingAudioSrc(null);
-      if (fallbackText) speakEnglish(fallbackText, accent, speechRate);
-    });
-  };
-
-  const playSgdSpeakersSequence = (speakers: Array<{ id: number; audio: string; text: string }>) => {
-    if (sgdSeqStep !== null) {
-      stopAllAudio();
-      return;
-    }
-    if (speakers.length === 0) return;
-    stopAllAudio();
-
-    const el = audioRef.current ?? new Audio();
-    audioRef.current = el;
-
-    const playStep = (idx: number) => {
-      if (idx >= speakers.length) {
-        setPlayingAudioSrc(null);
-        setSgdSeqStep(null);
-        return;
-      }
-      const sp = speakers[idx];
-      setSgdSeqStep(idx + 1);
-      setPlayingAudioSrc(sp.audio);
-      el.src = resolvePublicAsset(sp.audio);
-      el.onended = () => {
-        seqTimerRef.current = window.setTimeout(() => playStep(idx + 1), 320);
-      };
-      el.onerror = () => {
-        speakEnglish(sp.text, accent, speechRate, () => playStep(idx + 1));
-      };
-      el.play().catch(() => {
-        speakEnglish(sp.text, accent, speechRate, () => playStep(idx + 1));
-      });
-    };
-
-    playStep(0);
-  };
+  }, [sgdPlaybackRate, currentEntry?.uid]);
 
   // All done screen!
   if (!currentEntry) {
@@ -585,81 +521,124 @@ export const DailyFocusStage: React.FC<DailyFocusStageProps> = ({
         {/* ================= 4. SGD CARD ================= */}
         {sgdItem && (
           <div className="card-body-stack">
-            <div className="sgd-topic-banner">
-              <div>
-                <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>討論主題</div>
-                <div style={{ fontSize: '1.05rem', fontWeight: 700 }}>
-                  {sgdItem.topic} <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>({sgdItem.topicZh})</span>
+            <div className="sgd-discussion-card">
+              <div className="sgd-discussion-head">
+                <div>
+                  <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
+                    三人實境討論聽力（約 {Math.max(1, Math.round(sgdItem.estDurationSec / 60))}–{Math.max(2, Math.ceil(sgdItem.estDurationSec / 60))} 分鐘 · 澳／英／美三聲道）
+                  </div>
+                  <div style={{ fontSize: '1.05rem', fontWeight: 700, marginTop: '0.15rem' }}>
+                    {sgdItem.title}
+                    {sgdItem.topicZh && (
+                      <span style={{ color: 'var(--text-secondary)', fontWeight: 500 }}>
+                        {' '}({sgdItem.topicZh})
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="mode-seg" aria-label="播放速度">
+                  {[0.9, 1.0, 1.15].map((r) => (
+                    <button
+                      key={r}
+                      type="button"
+                      className={sgdPlaybackRate === r ? 'active' : ''}
+                      onClick={() => setSgdPlaybackRate(r)}
+                    >
+                      {r}x
+                    </button>
+                  ))}
                 </div>
               </div>
-              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+
+              <div className="sgd-narration-line">{sgdItem.narration}</div>
+
+              {sgdItem.audioUrl ? (
+                <div className="sgd-audio-player-wrap">
+                  <audio
+                    ref={sgdAudioElRef}
+                    key={sgdItem.audioUrl}
+                    controls
+                    preload="metadata"
+                    src={sgdItem.audioUrl}
+                    className="sgd-native-audio"
+                    onLoadedMetadata={(e) => {
+                      e.currentTarget.playbackRate = sgdPlaybackRate;
+                    }}
+                  />
+                </div>
+              ) : (
+                <div className="note-muted">正在載入本週三人討論音檔…</div>
+              )}
+
+              <div className="sgd-card-toolbar">
+                <span style={{ fontSize: '0.77rem', color: 'var(--text-muted)' }}>
+                  邊聽邊記 3 位講者立場與結論，聽完後按下方開始口說總結
+                </span>
                 <button
                   type="button"
-                  className="btn btn-audio-hero"
-                  onClick={() => playSgdSpeakersSequence(sgdItem.speakers)}
-                >
-                  <Volume2 size={16} />
-                  {sgdSeqStep !== null
-                    ? `播放中（講者 ${sgdSeqStep} / ${sgdItem.speakers.length} · 點擊停止）`
-                    : '播放三人討論音檔'}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost"
+                  className="text-link-subtle"
                   onClick={() => setRevealHint((v) => !v)}
                 >
-                  {revealHint ? '收起講者記憶卡' : '查看 3 位講者重點'}
+                  {revealHint ? '隱藏對話逐字稿' : '查看完整三人對話逐字稿'}
                 </button>
               </div>
             </div>
 
             {(revealHint || attempted) && (
-              <div className="sgd-speakers-grid animate-in">
-                {sgdItem.speakers.map((sp) => {
-                  const isPlayingThis = playingAudioSrc === sp.audio;
-                  return (
-                    <div
-                      key={sp.id}
-                      className="sgd-speaker-mini"
-                      style={
-                        isPlayingThis
-                          ? { borderColor: 'var(--accent-jade)', background: 'var(--accent-jade-soft)' }
-                          : undefined
-                      }
-                      onClick={() => playMp3(sp.audio, sp.text)}
-                    >
-                      <img
-                        src={resolvePublicAsset(sp.image)}
-                        alt={`Speaker ${sp.id}`}
-                        className="sgd-thumb"
-                        loading="lazy"
-                      />
-                      <div>
-                        <div style={{ fontSize: '0.82rem', fontWeight: 600 }}>
-                          {isPlayingThis ? '🔊 ' : ''}
-                          {sp.text}
+              <div className="sgd-transcript-panel animate-in">
+                {sgdItem.turns.length > 0 && (
+                  <>
+                    <div className="sgd-panel-label">完整三人討論原文逐字稿（共 {sgdItem.turns.length} 輪對話）</div>
+                    <div className="sgd-turns-list">
+                      {sgdItem.turns.map((turn, idx) => (
+                        <div key={idx} className={`sgd-turn-row role-${turn.roleIdx % 3}`}>
+                          <span className="sgd-speaker-badge">{turn.speaker}</span>
+                          <p className="sgd-turn-text">{turn.text}</p>
                         </div>
-                        <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: '0.15rem' }}>
-                          {sp.textZh}
-                        </div>
-                      </div>
+                      ))}
                     </div>
-                  );
-                })}
+                  </>
+                )}
+
+                {sgdItem.referenceSummaryCues && sgdItem.referenceSummaryCues.length > 0 && (
+                  <div className="sgd-ref-summary">
+                    <div className="sgd-panel-label" style={{ marginTop: '0.85rem' }}>
+                      參考總結重點（你的答題記憶卡 · 非聽力原音）
+                    </div>
+                    <div className="sgd-speakers-grid">
+                      {sgdItem.referenceSummaryCues.map((sp) => (
+                        <div key={sp.id} className="sgd-speaker-mini" style={{ cursor: 'default' }}>
+                          <img
+                            src={resolvePublicAsset(sp.image)}
+                            alt={`Summary ${sp.id}`}
+                            className="sgd-thumb"
+                            loading="lazy"
+                          />
+                          <div>
+                            <div style={{ fontSize: '0.82rem', fontWeight: 600 }}>{sp.text}</div>
+                            <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginTop: '0.15rem' }}>
+                              {sp.textZh}
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
             <AiSpeechScorerBox
               idPrefix={`sgd-${sgdItem.id}`}
               taskLabel="Summarize Group Discussion (SGD)"
-              recordSeconds={60}
-              expectedKeywordsOrWords={sgdItem.speakers
-                .map((s) => s.text)
-                .join(' ')
-                .split(/\s+/)
-                .filter((w) => w.length >= 5)}
+              recordSeconds={120}
+              expectedKeywordsOrWords={sgdItem.keywords}
               isVerbatimTask={false}
-              promptSummary={`Topic: ${sgdItem.topic}. ${sgdItem.speakers.map((s) => s.text).join('. ')}`}
+              promptSummary={`Topic: ${sgdItem.title}. ${sgdItem.narration} ${sgdItem.turns
+                .map((t) => `${t.speaker}: ${t.text}`)
+                .join(' ')
+                .slice(0, 1400)}`}
               resetTrigger={currentEntry.uid}
               onScored={(band) => {
                 setLatestScore(band);
